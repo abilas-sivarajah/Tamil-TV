@@ -70,9 +70,12 @@ class CardPresenter(
             setPadding(dp(2), dp(4), dp(2), dp(4))
         }
 
+        val unfocusedBg = roundedRect(surfaceColor, cornerRadius)
+        val focusedBg = roundedRect(elevatedColor, cornerRadius)
+
         val imageContainer = FrameLayout(context).apply {
             layoutParams = LinearLayout.LayoutParams(dp(cardWidthDp - 4), dp(cardHeightDp))
-            background = roundedRect(surfaceColor, cornerRadius)
+            background = unfocusedBg
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: android.graphics.Outline) {
                     outline.setRoundRect(0, 0, view.width, view.height, cornerRadius)
@@ -216,7 +219,7 @@ class CardPresenter(
                 .start()
             v.elevation = if (hasFocus) dpF(10f) else 0f
             borderOverlay.background = if (hasFocus) focusedBorder else unfocusedBorder
-            imageContainer.background = roundedRect(if (hasFocus) elevatedColor else surfaceColor, cornerRadius)
+            imageContainer.background = if (hasFocus) focusedBg else unfocusedBg
             titleView.setTextColor(if (hasFocus) accentColor else textPrimary)
         }
 
@@ -288,6 +291,10 @@ class CardPresenter(
 
     override fun onUnbindViewHolder(viewHolder: ViewHolder) {
         val holder = viewHolder as CardViewHolder
+        holder.view.animate().cancel()
+        holder.view.scaleX = 1.0f
+        holder.view.scaleY = 1.0f
+        holder.view.elevation = 0f
         holder.imageView.dispose()
         holder.imageView.setImageDrawable(null)
     }

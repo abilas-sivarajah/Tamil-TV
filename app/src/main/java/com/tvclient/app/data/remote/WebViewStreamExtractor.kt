@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -14,7 +15,10 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.tvclient.app.TvApp
 import com.tvclient.app.data.model.StreamResponse
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -24,24 +28,45 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 /**
- * Loest den verschluesselten Video-Player (z. B. playallu / JWPlayer) direkt auf dem
- * Fire TV Stick mit einer unsichtbaren Hintergrund-WebView auf.
- *
- * Sobald die .m3u8-Stream-URL abgegriffen wurde, wird die WebView sofort vollstaendig
- * beendet (destroy()), sodass waehrend der eigentlichen Filmwiedergabe im ExoPlayer
- * 0 MB RAM und 0 % CPU durch die WebView belegt werden.
+ * Loest verschluesselte Film-Player (Tamilgun) auf:
+ * 1. Schnellpfad: [PlayalluExtractor] entschluesst Playallu-Streams direkt per HTTP (~0,3 s,
+ *    0 MB WebView-RAM).
+ * 2. Fallback: Unsichtbare Hintergrund-WebView fuer andere Hoster oder falls Playallu seine
+ *    Verschluesselung aendert. Sobald die Stream-URL gefunden wurde, wird die WebView sofort
+ *    komplett zerstört (destroy()).
  */
 object WebViewStreamExtractor {
 
     private const val STREAM_CACHE_TTL_MS = 2 * 60 * 60 * 1000L // 2 Stunden
-    private const val EXTRACT_TIMEOUT_MS = 18_000L
+    private const val EXTRACT_TIMEOUT_MS = 10_000L
 
     private val streamCache = ConcurrentHashMap<String, Pair<Long, StreamResponse>>()
+    private val inFlight = ConcurrentHashMap<String, Deferred<StreamResponse>>()
 
-    private val JS_JWPLAYER_HOOK = """
+    private val JS_STREAM_HOOK = """
         (function() {
             if (window.__tgJwHooked) return;
             window.__tgJwHooked = true;
+
+            function notifyUrl(u) {
+                try {
+                    if (u && typeof u === 'string') {
+                        var s = u.trim();
+                        if (s.indexOf('//') === 0) s = 'https:' + s;
+                        if (s.indexOf('http') === 0) AndroidBridge.onStreamFound(s);
+                    }
+                } catch (e) {}
+            }
+
+            // Kuenstliche 1000-ms-Verzoegerung im Playallu-Skript ueberspringen
+            var origSetTimeout = window.setTimeout;
+            window.setTimeout = function(fn, delay) {
+                if (typeof delay === 'number' && delay >= 800 && delay <= 1500) {
+                    return origSetTimeout.call(window, fn, 10);
+                }
+                return origSetTimeout.apply(this, arguments);
+            };
+
             var origJw = window.jwplayer;
             function wrapJw(val) {
                 if (typeof val !== 'function') return val;
@@ -53,13 +78,13 @@ object WebViewStreamExtractor {
                             try {
                                 if (cfg && cfg.sources && cfg.sources.length) {
                                     for (var i = 0; i < cfg.sources.length; i++) {
-                                        if (cfg.sources[i].file) {
-                                            AndroidBridge.onStreamFound(cfg.sources[i].file);
+                                        if (cfg.sources[i] && cfg.sources[i].file) {
+                                            notifyUrl(cfg.sources[i].file);
                                         }
                                     }
                                 }
                                 if (cfg && cfg.file) {
-                                    AndroidBridge.onStreamFound(cfg.file);
+                                    notifyUrl(cfg.file);
                                 }
                             } catch (e) {}
                             return origSetup.apply(this, arguments);
@@ -89,14 +114,32 @@ object WebViewStreamExtractor {
 
     fun invalidate(movieId: String) {
         streamCache.remove(movieId)
+        TamilgunScraper.invalidateMoviePage(movieId)
     }
 
-    suspend fun resolveStream(movieId: String): StreamResponse {
+    suspend fun resolveStream(movieId: String): StreamResponse = coroutineScope {
         val now = System.currentTimeMillis()
         streamCache[movieId]?.let { (ts, cached) ->
-            if (now - ts < STREAM_CACHE_TTL_MS) return cached
+            if (now - ts < STREAM_CACHE_TTL_MS) return@coroutineScope cached
         }
 
+        val existing = inFlight[movieId]
+        if (existing != null && existing.isActive) {
+            return@coroutineScope existing.await()
+        }
+
+        val deferred = async {
+            try {
+                resolveStreamInternal(movieId)
+            } finally {
+                inFlight.remove(movieId)
+            }
+        }
+        inFlight[movieId] = deferred
+        deferred.await()
+    }
+
+    private suspend fun resolveStreamInternal(movieId: String): StreamResponse {
         val pageInfo = withContext(Dispatchers.IO) {
             TamilgunScraper.fetchMoviePageInfo(movieId)
         }
@@ -105,34 +148,62 @@ object WebViewStreamExtractor {
             throw IllegalStateException("Kein Video-Player auf der Filmseite gefunden")
         }
 
+        // 1. Schnellpfad: Direkte HTTP-Entschluesselung fuer Playallu ohne WebView (~0,3 s)
+        for (playerUrl in pageInfo.playerUrls) {
+            if (PlayalluExtractor.isSupportedUrl(playerUrl)) {
+                val direct = withContext(Dispatchers.IO) {
+                    PlayalluExtractor.tryExtract(playerUrl)
+                }
+                if (direct != null) {
+                    val response = buildStreamResponse(
+                        streamUrl = direct.streamUrl,
+                        referer = "${direct.origin}/",
+                        origin = direct.origin,
+                        title = pageInfo.title
+                    )
+                    streamCache[movieId] = System.currentTimeMillis() to response
+                    return response
+                }
+            }
+        }
+
+        // 2. Fallback: Hintergrund-WebView (falls ein anderer Hoster genutzt wird)
         for (playerUrl in pageInfo.playerUrls) {
             val streamUrl = extractFromPlayerUrl(playerUrl)
             if (!streamUrl.isNullOrBlank()) {
-                val isHls = streamUrl.contains(".m3u8", ignoreCase = true) ||
-                    streamUrl.contains("/m3u8/", ignoreCase = true)
-                val referer = if (playerUrl.contains("playallu", ignoreCase = true)) {
-                    "https://play.playallu.xyz/"
-                } else {
-                    "https://tamilgun.now/"
-                }
-
-                val response = StreamResponse(
-                    url = streamUrl,
-                    type = if (isHls) "hls" else "mp4",
-                    headers = mapOf(
-                        "User-Agent" to ApiClient.DESKTOP_USER_AGENT,
-                        "Referer" to referer
-                    ),
-                    title = pageInfo.title,
-                    startPositionMs = 0L,
-                    subtitles = emptyList()
-                )
-                streamCache[movieId] = now to response
+                val isPlayallu = playerUrl.contains("playallu", ignoreCase = true)
+                val origin = if (isPlayallu) "https://play.playallu.xyz" else null
+                val referer = if (isPlayallu) "https://play.playallu.xyz/" else "https://tamilgun.now/"
+                val response = buildStreamResponse(streamUrl, referer, origin, pageInfo.title)
+                streamCache[movieId] = System.currentTimeMillis() to response
                 return response
             }
         }
 
         throw IllegalStateException("Stream-URL konnte nicht aus dem Player extrahiert werden")
+    }
+
+    private fun buildStreamResponse(
+        streamUrl: String,
+        referer: String,
+        origin: String?,
+        title: String
+    ): StreamResponse {
+        val isHls = streamUrl.contains(".m3u8", ignoreCase = true) ||
+            streamUrl.contains("/m3u8/", ignoreCase = true)
+        val headers = buildMap {
+            put("User-Agent", ApiClient.DESKTOP_USER_AGENT)
+            put("Referer", referer)
+            if (origin != null) put("Origin", origin)
+        }
+        return StreamResponse(
+            url = streamUrl,
+            type = if (isHls) "hls" else "mp4",
+            headers = headers,
+            title = title,
+            startPositionMs = 0L,
+            subtitles = emptyList()
+        )
     }
 
     @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
@@ -165,9 +236,8 @@ object WebViewStreamExtractor {
                             settings.apply {
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
-                                databaseEnabled = true
                                 mediaPlaybackRequiresUserGesture = false
-                                blockNetworkImage = true // Spart massiv Bandbreite & RAM
+                                blockNetworkImage = true
                                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                                 cacheMode = WebSettings.LOAD_DEFAULT
                                 userAgentString = ApiClient.DESKTOP_USER_AGENT
@@ -188,12 +258,12 @@ object WebViewStreamExtractor {
                             webViewClient = object : WebViewClient() {
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                     super.onPageStarted(view, url, favicon)
-                                    view?.evaluateJavascript(JS_JWPLAYER_HOOK, null)
+                                    view?.evaluateJavascript(JS_STREAM_HOOK, null)
                                 }
 
                                 override fun onLoadResource(view: WebView?, url: String?) {
                                     super.onLoadResource(view, url)
-                                    view?.evaluateJavascript(JS_JWPLAYER_HOOK, null)
+                                    view?.evaluateJavascript(JS_STREAM_HOOK, null)
                                     if (url != null && isDirectStreamUrl(url)) {
                                         finishWith(url)
                                     }
@@ -201,7 +271,30 @@ object WebViewStreamExtractor {
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
-                                    view?.evaluateJavascript(JS_JWPLAYER_HOOK, null)
+                                    view?.evaluateJavascript(JS_STREAM_HOOK, null)
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: WebResourceError?
+                                ) {
+                                    super.onReceivedError(view, request, error)
+                                    // Totes Haupt-iFrame sofort ueberspringen statt volles Timeout abzuwarten
+                                    if (request?.isForMainFrame == true) {
+                                        finishWith(null)
+                                    }
+                                }
+
+                                override fun onReceivedHttpError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    errorResponse: WebResourceResponse?
+                                ) {
+                                    super.onReceivedHttpError(view, request, errorResponse)
+                                    if (request?.isForMainFrame == true && (errorResponse?.statusCode ?: 200) >= 400) {
+                                        finishWith(null)
+                                    }
                                 }
 
                                 override fun shouldInterceptRequest(
@@ -212,8 +305,6 @@ object WebViewStreamExtractor {
 
                                     if (isDirectStreamUrl(reqUrl)) {
                                         finishWith(reqUrl)
-                                        // Den eigentlichen Video-Download in der WebView blockieren,
-                                        // damit ExoPlayer sofort die volle Bandbreite bekommt!
                                         return emptyResponse()
                                     }
 
@@ -258,8 +349,6 @@ object WebViewStreamExtractor {
                     webView?.loadUrl("about:blank")
                     webView?.destroy()
                 } catch (_: Throwable) {}
-                // Sonst ruft das noch ausstehende Aufraeumen aus invokeOnCancellation
-                // (Timeout) Methoden auf der bereits zerstoerten WebView auf
                 webView = null
             }
         }
@@ -272,16 +361,18 @@ object WebViewStreamExtractor {
     }
 
     private fun shouldBlockResource(url: String): Boolean {
-        val lower = url.lowercase()
+        val lower = url.substringBefore('?').lowercase()
         return lower.endsWith(".jpg") ||
             lower.endsWith(".jpeg") ||
             lower.endsWith(".png") ||
             lower.endsWith(".gif") ||
             lower.endsWith(".webp") ||
+            lower.endsWith(".avif") ||
             lower.endsWith(".woff") ||
             lower.endsWith(".woff2") ||
             lower.endsWith(".ttf") ||
             lower.contains("google-analytics") ||
+            lower.contains("googletagmanager") ||
             lower.contains("doubleclick") ||
             lower.contains("googlesyndication")
     }

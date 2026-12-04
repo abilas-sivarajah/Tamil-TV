@@ -96,11 +96,8 @@ class SeriesFragment : BrowseSupportFragment() {
     }
 
     private fun setupInitialRows() {
-        for (page in 1..INITIAL_PAGE_ROWS) {
-            ensurePageRowExists(page)
-        }
+        ensurePageRowExists(1)
         loadPageIfNeeded(1)
-        loadPageIfNeeded(2)
     }
 
     private fun ensurePageRowExists(page: Int) {
@@ -152,6 +149,9 @@ class SeriesFragment : BrowseSupportFragment() {
                         trimToLastPage(page)
                     } else if (page + 1 <= lastPage) {
                         ensurePageRowExists(page + 1)
+                        if (page == 1) {
+                            loadPageIfNeeded(2)
+                        }
                     }
                 }
                 .onFailure {
@@ -169,7 +169,6 @@ class SeriesFragment : BrowseSupportFragment() {
 
     companion object {
         private const val ARG_SERIES = "arg_series"
-        private const val INITIAL_PAGE_ROWS = 5
         private const val MAX_PAGES = 30
 
         fun newInstance(series: Movie): SeriesFragment =

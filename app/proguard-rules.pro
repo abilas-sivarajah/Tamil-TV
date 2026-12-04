@@ -12,5 +12,11 @@
 -keep class com.tvclient.app.data.model.** { *; }
 -keepclassmembers class com.tvclient.app.data.model.** { <fields>; }
 
+# WebView-JavascriptInterface darf im Release-Build nicht entfernt oder umbenannt werden
+-keepattributes *Annotation*,JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
 # Media3
 -dontwarn androidx.media3.**

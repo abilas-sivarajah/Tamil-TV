@@ -17,7 +17,9 @@ data class StreamResponse(
     @SerializedName("subtitles") val subtitles: List<SubtitleTrack>? = null,
     /** Optionaler Startpunkt in Millisekunden (z. B. "weiterschauen"). */
     @SerializedName("start_position_ms") val startPositionMs: Long? = null,
-    @SerializedName("title") val title: String? = null
+    @SerializedName("title") val title: String? = null,
+    /** Optionale Ersatz-Streams (andere CDN-Quelle / Mirror), falls [url] fehlschlaegt. */
+    @SerializedName("fallback_streams") val fallbackStreams: List<StreamResponse>? = null
 ) : Serializable {
 
     val userAgent: String?

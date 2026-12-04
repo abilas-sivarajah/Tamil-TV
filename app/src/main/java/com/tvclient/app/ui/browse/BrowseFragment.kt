@@ -106,7 +106,7 @@ class BrowseFragment : BrowseSupportFragment() {
                             ListRow(HeaderItem(index.toLong(), category.title), listAdapter)
                         )
                     }
-                    // Nur die erste Zeile sofort laden; der Rest folgt beim Durchnavigieren.
+                    // Live TV, Serien & erste Filmzeile sofort laden; Rest beim Hinscrollen.
                     rowStates.values.take(INITIAL_ROWS_TO_PREFETCH).forEach { loadNextPage(it) }
                     addAppRow(categories.size)
                 }
@@ -212,7 +212,7 @@ class BrowseFragment : BrowseSupportFragment() {
         private const val REFRESH_CARD_ID = "app:refresh_catalog"
         private const val UPDATE_CARD_ID = "app:check_update"
         private const val PREFETCH_DISTANCE = 6
-        private const val INITIAL_ROWS_TO_PREFETCH = 5
+        private const val INITIAL_ROWS_TO_PREFETCH = 3
     }
 }
 

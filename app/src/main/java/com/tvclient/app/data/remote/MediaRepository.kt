@@ -74,13 +74,22 @@ object MediaRepository {
     suspend fun stream(movie: Movie): Result<StreamResponse> {
         movie.stream?.let { return Result.success(it) }
         return try {
-            if (movie.id.startsWith(TamildhoolScraper.PREFIX_EPISODE)) {
-                val info = withContext(Dispatchers.IO) {
-                    TamildhoolScraper.resolveEpisodeStream(movie.id)
+            when {
+                movie.isLiveTv -> {
+                    val info = withContext(Dispatchers.IO) {
+                        TamilLiveTvScraper.resolveLiveStream(movie.id)
+                    }
+                    Result.success(info)
                 }
-                Result.success(info)
-            } else {
-                Result.success(WebViewStreamExtractor.resolveStream(movie.id))
+                movie.id.startsWith(TamildhoolScraper.PREFIX_EPISODE) -> {
+                    val info = withContext(Dispatchers.IO) {
+                        TamildhoolScraper.resolveEpisodeStream(movie.id)
+                    }
+                    Result.success(info)
+                }
+                else -> {
+                    Result.success(WebViewStreamExtractor.resolveStream(movie.id))
+                }
             }
         } catch (e: CancellationException) {
             // Player verlassen: Abbruch weiterreichen statt ihn als Fehler anzuzeigen
@@ -92,14 +101,15 @@ object MediaRepository {
 
     /** Gemerkte Stream-URL verwerfen, z. B. weil sie abgelaufen ist und nicht mehr spielt. */
     fun invalidateStream(movie: Movie) {
-        if (movie.id.startsWith(TamildhoolScraper.PREFIX_EPISODE)) {
-            TamildhoolScraper.invalidateStream(movie.id)
-        } else {
-            WebViewStreamExtractor.invalidate(movie.id)
+        when {
+            movie.isLiveTv -> TamilLiveTvScraper.invalidateStream(movie.id)
+            movie.id.startsWith(TamildhoolScraper.PREFIX_EPISODE) -> TamildhoolScraper.invalidateStream(movie.id)
+            else -> WebViewStreamExtractor.invalidate(movie.id)
         }
     }
 
     fun clearAllCaches() {
+        TamilLiveTvScraper.clearCache()
         TamildhoolScraper.clearCache()
         TamilgunScraper.clearCache()
     }

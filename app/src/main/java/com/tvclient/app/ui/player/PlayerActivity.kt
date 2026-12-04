@@ -28,6 +28,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -59,6 +60,7 @@ class PlayerActivity : FragmentActivity() {
     private lateinit var binding: ActivityPlayerBinding
     private var player: ExoPlayer? = null
     private var streamInfo: StreamResponse? = null
+    private var fallbackQueue: ArrayDeque<StreamResponse> = ArrayDeque()
     private var movie: Movie? = null
     private var resolveJob: Job? = null
 
@@ -77,6 +79,7 @@ class PlayerActivity : FragmentActivity() {
         streamInfo = savedInstanceState?.let {
             BundleCompat.getSerializable(it, STATE_STREAM, StreamResponse::class.java)
         }
+        fallbackQueue = ArrayDeque(streamInfo?.fallbackStreams.orEmpty())
         playbackPosition = savedInstanceState?.getLong(STATE_POSITION, C.TIME_UNSET) ?: C.TIME_UNSET
         playWhenReady = savedInstanceState?.getBoolean(STATE_PLAY_WHEN_READY, true) ?: true
 
@@ -105,6 +108,7 @@ class PlayerActivity : FragmentActivity() {
         releasePlayer(keepPosition = false)
         movie = newMovie
         streamInfo = null
+        fallbackQueue.clear()
         playbackPosition = C.TIME_UNSET
         playWhenReady = true
         binding.title.text = newMovie.title
@@ -120,6 +124,7 @@ class PlayerActivity : FragmentActivity() {
         if (target != null && target.stream == null && streamInfo != null) {
             MediaRepository.invalidateStream(target)
             streamInfo = null
+            fallbackQueue.clear()
         }
         resolveAndPlay()
     }
@@ -127,7 +132,7 @@ class PlayerActivity : FragmentActivity() {
     private fun resolveAndPlay() {
         val cached = streamInfo
         if (cached != null) {
-            startPlayback(cached)
+            startPlayback(cached, resetFallbacks = false)
             return
         }
         val target = movie ?: return
@@ -138,13 +143,14 @@ class PlayerActivity : FragmentActivity() {
             MediaRepository.stream(target)
                 .onSuccess { info ->
                     streamInfo = info
+                    fallbackQueue = ArrayDeque(info.fallbackStreams.orEmpty())
                     if (info.startPositionMs != null && playbackPosition == C.TIME_UNSET) {
                         playbackPosition = info.startPositionMs
                     }
                     // App inzwischen verlassen? Dann nicht im Hintergrund losspielen -
                     // onStart() startet mit dem gemerkten streamInfo, sobald sie zurueck ist.
                     if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                        startPlayback(info)
+                        startPlayback(info, resetFallbacks = false)
                     }
                 }
                 .onFailure {
@@ -153,7 +159,10 @@ class PlayerActivity : FragmentActivity() {
         }
     }
 
-    private fun startPlayback(info: StreamResponse) {
+    private fun startPlayback(info: StreamResponse, resetFallbacks: Boolean = true) {
+        if (resetFallbacks) {
+            fallbackQueue = ArrayDeque(info.fallbackStreams.orEmpty())
+        }
         releasePlayer(keepPosition = true)
         binding.errorGroup.visibility = View.GONE
 
@@ -166,9 +175,21 @@ class PlayerActivity : FragmentActivity() {
         val renderersFactory = DefaultRenderersFactory(this)
             .setEnableDecoderFallback(true)
 
+        // Schnelleres Anlaufen (1,0 s statt 2,5 s Vorlauf) bei Stick-freundlicher Puffergroesse
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                MIN_BUFFER_MS,
+                MAX_BUFFER_MS,
+                BUFFER_FOR_PLAYBACK_MS,
+                BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
         val exo = ExoPlayer.Builder(this)
             .setRenderersFactory(renderersFactory)
             .setTrackSelector(trackSelector)
+            .setLoadControl(loadControl)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory(info)))
             .setSeekBackIncrementMs(SEEK_STEP_MS)
             .setSeekForwardIncrementMs(SEEK_STEP_MS)
@@ -252,6 +273,14 @@ class PlayerActivity : FragmentActivity() {
             if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && exo != null) {
                 exo.seekToDefaultPosition()
                 exo.prepare()
+                return
+            }
+            // Automatischer Wechsel auf den naechsten Ersatz-Stream (anderes CDN / Mirror)
+            val nextStream = fallbackQueue.removeFirstOrNull()
+            if (nextStream != null) {
+                streamInfo = nextStream
+                showLoading()
+                startPlayback(nextStream, resetFallbacks = false)
                 return
             }
             showError(getString(R.string.player_playback_failed, error.errorCodeName))
@@ -366,6 +395,7 @@ class PlayerActivity : FragmentActivity() {
         releasePlayer(keepPosition = false)
         movie = nextMovie
         streamInfo = null
+        fallbackQueue.clear()
         playbackPosition = C.TIME_UNSET
         playWhenReady = true
         binding.title.text = "${nextIdx + 1}/${channels.size} · ${nextMovie.title}"
@@ -410,7 +440,7 @@ class PlayerActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (player == null) streamInfo?.let { startPlayback(it) }
+        if (player == null) streamInfo?.let { startPlayback(it, resetFallbacks = false) }
     }
 
     override fun onResume() {
@@ -472,6 +502,10 @@ class PlayerActivity : FragmentActivity() {
         private const val SEEK_STEP_MS = 10_000L
         private const val SEEK_STEP_LONG_MS = 60_000L
         private const val CONTROLLER_TIMEOUT_MS = 4_000
+        private const val MIN_BUFFER_MS = 12_000
+        private const val MAX_BUFFER_MS = 30_000
+        private const val BUFFER_FOR_PLAYBACK_MS = 1_000
+        private const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 2_000
         private const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 9; AFTKA) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -483,4 +517,4 @@ class PlayerActivity : FragmentActivity() {
 
 /** Erste Zeile einer Exception-Meldung, gekuerzt fuer die Anzeige auf dem TV. */
 private fun Throwable.shortMessage(): String =
-    (message ?: this::class.java.simpleName).take(160)
+    (message ?: this::class.java.simpleName).take(220)

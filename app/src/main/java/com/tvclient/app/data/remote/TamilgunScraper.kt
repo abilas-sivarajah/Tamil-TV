@@ -25,8 +25,10 @@ object TamilgunScraper {
     )
 
     private val catalogCache = ConcurrentHashMap<String, Pair<Long, MovieListResponse>>()
+    private val pageInfoCache = ConcurrentHashMap<String, Pair<Long, MoviePageInfo>>()
+    private val keyLocks = ConcurrentHashMap<String, Any>()
 
-    private val videoSlugRegex = Regex("""/video/([^/]+)/?$""")
+    private val videoSlugRegex = Regex("""/video/([^/?#]+)/?$""")
     private val yearRegex = Regex("""\b(20\d{2}|19\d{2})\b""")
     private val junkSuffixRegex = Regex("""-\s*TamilGun.*""", RegexOption.IGNORE_CASE)
     private val junkTagsRegex = Regex("""\b(HD|720p|1080p|DVD|Watch Online|Full Movie)\b""", RegexOption.IGNORE_CASE)
@@ -36,6 +38,11 @@ object TamilgunScraper {
 
     fun clearCache() {
         catalogCache.clear()
+        pageInfoCache.clear()
+    }
+
+    fun invalidateMoviePage(movieId: String) {
+        pageInfoCache.remove(movieId)
     }
 
     fun scrapeMovies(categoryId: String, page: Int): MovieListResponse {
@@ -45,36 +52,52 @@ object TamilgunScraper {
             if (now - ts < CACHE_TTL_MS) return cached
         }
 
-        val url = buildCategoryUrl(categoryId, page)
-        val html = fetchHtml(url)
-        val result = parseMovieList(html, page)
-        if (result.items.isNotEmpty()) {
-            catalogCache[cacheKey] = now to result
+        val lock = keyLocks.getOrPut(cacheKey) { Any() }
+        synchronized(lock) {
+            catalogCache[cacheKey]?.let { (ts, cached) ->
+                if (System.currentTimeMillis() - ts < CACHE_TTL_MS) return cached
+            }
+
+            val url = buildCategoryUrl(categoryId, page)
+            val html = fetchHtml(url, allowNotFoundEmpty = page > 1)
+                ?: return MovieListResponse(emptyList(), page, hasMore = false)
+            val result = parseMovieList(html, page)
+            if (result.items.isNotEmpty()) {
+                catalogCache[cacheKey] = System.currentTimeMillis() to result
+            }
+            return result
         }
-        return result
     }
 
     fun searchMovies(query: String, page: Int): MovieListResponse {
         val cleanQuery = query.trim()
-        val cacheKey = "search_${cleanQuery}_$page"
+        val cacheKey = "search_${cleanQuery.lowercase()}_$page"
         val now = System.currentTimeMillis()
         catalogCache[cacheKey]?.let { (ts, cached) ->
             if (now - ts < CACHE_TTL_MS) return cached
         }
 
-        val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
-        val url = if (page <= 1) {
-            "$BASE_URL/?s=$encoded"
-        } else {
-            "$BASE_URL/page/$page/?s=$encoded"
-        }
+        val lock = keyLocks.getOrPut(cacheKey) { Any() }
+        synchronized(lock) {
+            catalogCache[cacheKey]?.let { (ts, cached) ->
+                if (System.currentTimeMillis() - ts < CACHE_TTL_MS) return cached
+            }
 
-        val html = fetchHtml(url)
-        val result = parseMovieList(html, page)
-        if (result.items.isNotEmpty()) {
-            catalogCache[cacheKey] = now to result
+            val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
+            val url = if (page <= 1) {
+                "$BASE_URL/?s=$encoded"
+            } else {
+                "$BASE_URL/page/$page/?s=$encoded"
+            }
+
+            val html = fetchHtml(url, allowNotFoundEmpty = page > 1)
+                ?: return MovieListResponse(emptyList(), page, hasMore = false)
+            val result = parseMovieList(html, page)
+            if (result.items.isNotEmpty()) {
+                catalogCache[cacheKey] = System.currentTimeMillis() to result
+            }
+            return result
         }
-        return result
     }
 
     data class MoviePageInfo(
@@ -83,31 +106,39 @@ object TamilgunScraper {
     )
 
     fun fetchMoviePageInfo(movieId: String): MoviePageInfo {
+        val now = System.currentTimeMillis()
+        pageInfoCache[movieId]?.let { (ts, cached) ->
+            if (now - ts < CACHE_TTL_MS) return cached
+        }
+
         val url = if (movieId.startsWith("http")) {
             movieId
         } else {
             "$BASE_URL/video/$movieId/"
         }
 
-        val html = fetchHtml(url)
+        val html = fetchHtml(url) ?: throw IllegalStateException("Filmseite nicht gefunden")
         val doc = Jsoup.parse(html, url)
         val rawTitle = doc.title().ifBlank { movieId }
         val title = cleanTitle(rawTitle).ifBlank { movieId }
 
         val iframes = doc.select("iframe")
             .mapNotNull { el ->
-                // abs: loest auch protokoll-relative (//player...) und relative Quellen auf
                 el.attr("abs:src").ifBlank { el.attr("abs:data-src") }.takeIf { it.startsWith("http") }
             }
             .distinct()
 
-        // playallu bevorzugen, da der JWPlayer-Extractor dort den direkten HLS-Stream liefert
-        val sortedPlayers = iframes.sortedByDescending { it.contains("playallu", ignoreCase = true) }
+        // playallu bevorzugen, da PlayalluExtractor dort den direkten HLS-Stream ohne WebView liefert
+        val sortedPlayers = iframes.sortedByDescending { PlayalluExtractor.isSupportedUrl(it) }
 
-        return MoviePageInfo(
+        val info = MoviePageInfo(
             title = title,
             playerUrls = sortedPlayers
         )
+        if (sortedPlayers.isNotEmpty()) {
+            pageInfoCache[movieId] = System.currentTimeMillis() to info
+        }
+        return info
     }
 
     private fun buildCategoryUrl(categoryId: String, page: Int): String {
@@ -129,7 +160,7 @@ object TamilgunScraper {
         val seenIds = HashSet<String>()
 
         for (a in doc.select("a[href*=/video/]")) {
-            val href = a.attr("href")
+            val href = a.attr("href").substringBefore('?').substringBefore('#')
             val match = videoSlugRegex.find(href) ?: continue
             val movieId = match.groupValues[1]
             if (movieId.isBlank() || !seenIds.add(movieId)) continue
@@ -181,7 +212,7 @@ object TamilgunScraper {
             .replace(junkTagsRegex, "")
             .trim(' ', '-', '–', '|')
 
-    private fun fetchHtml(url: String): String {
+    private fun fetchHtml(url: String, allowNotFoundEmpty: Boolean = false): String? {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", ApiClient.DESKTOP_USER_AGENT)
@@ -189,6 +220,7 @@ object TamilgunScraper {
             .build()
 
         ApiClient.okHttp.newCall(req).execute().use { resp ->
+            if (allowNotFoundEmpty && resp.code == 404) return null
             if (!resp.isSuccessful) {
                 throw IllegalStateException("HTTP ${resp.code} bei $url")
             }
