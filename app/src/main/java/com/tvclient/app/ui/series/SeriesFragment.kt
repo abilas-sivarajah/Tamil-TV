@@ -86,12 +86,21 @@ class SeriesFragment : BrowseSupportFragment() {
         onItemViewSelectedListener = OnItemViewSelectedListener { _, _, _, row ->
             val listRow = row as? ListRow ?: return@OnItemViewSelectedListener
             val pageNum = listRow.headerItem?.id?.toInt() ?: return@OnItemViewSelectedListener
-            loadPageIfNeeded(pageNum)
-            // Naechste Seite schon mal vorbereiten, wenn man nach unten scrollt
-            if (pageNum + 1 <= lastPage) {
-                ensurePageRowExists(pageNum + 1)
-                loadPageIfNeeded(pageNum + 1)
-            }
+            // Leanback meldet die Auswahl auch MITTEN im Layout- bzw. Scroll-Durchlauf der
+            // Zeilenliste (z. B. beim allerersten Aufbau, solange Seite 1 noch laedt). Eine Zeile
+            // genau dann einzufuegen wirft "Cannot call this method while RecyclerView is computing
+            // a layout or scrolling" und die App stuerzt ab -> erst nach dem Durchlauf reagieren.
+            view?.post { onPageRowSelected(pageNum) }
+        }
+    }
+
+    private fun onPageRowSelected(pageNum: Int) {
+        if (view == null) return
+        loadPageIfNeeded(pageNum)
+        // Naechste Seite schon mal vorbereiten, wenn man nach unten scrollt
+        if (pageNum + 1 <= lastPage) {
+            ensurePageRowExists(pageNum + 1)
+            loadPageIfNeeded(pageNum + 1)
         }
     }
 
